@@ -35,9 +35,28 @@ sys elem 5: backend(endpoints) request body
 
 Scenario 1. Authentication and jwt generating; 
 source: input username & password through /token
-propagation: auth.py to auth_service.py -> check password -> jwt gen
+
+app/api/v1/endpoints/auth.py
+
+@router.post("/token")
+def login(form_data: OAuth2PasswordRequestForm = Depends()):
+
+propagation: auth.py to auth_service.py
+
+user = authenticate_user(db, form_data.username, form_data.password)
+
+-> check password -> jwt gen
+
+access_token = create_access_token(data={"sub": user.username})
+
 sanitization: check pass by hashing if everything was done carefully
+
+verify_password(plain_password, hashed_password)
+
 Sink: JWT-token generation(security.py)
+
+jwt.encode(data, SECRET_KEY, algorithm=ALGORITHM)
+
 Threats: weak or hardcoded pass = fake token
 CWE issues:
 CWE-287(Improper Authentication)
@@ -45,9 +64,25 @@ CWE-259(Hardcoded Credentials)
 
 Scenario 2. Access to user data, IDOR
 Source: Http request /users/{id} с with id params
-Propagation: users.py->user_service.py->crud/users.py->request in database
+app/api/v1/endpoints/user_management/users.py
+
+@router.get("/users/{user_id}")
+def get_user(user_id: int):
+
+Propagation: users.py->user_service.py
+
+return get_user_by_id(db, user_id)
+
+->crud/users.py->request in database
+crud/user.py
+
 Sanitization: no user_id checking
+if current_user.id == user_id  # (этого нет)
+
 Sink: SQL-query to database
+
+db.query(User).filter(User.id == user_id).first()
+
 Threats: first user can get second user’s data 
 CWE issues:
 CWE-639(Authorization bypass through user controlled key)
@@ -55,9 +90,27 @@ CWE-862(Missing Authorization)
 
 Scenario 3. Privilege Escalation
 Source: http post /users/{id}/roles/{roles_id}
-Propagation: roles.py->user_services.py->crud/role.py
+app/api/v1/endpoints/user_management/roles.py
+
+@router.post("/users/{user_id}/roles/{role_id}")
+
+Propagation: roles.py->user_services.py
+
+assign_role_to_user(user_id, role_id)
+
+->crud/role.py
+
+crud/role.py
+
 Sanitization: doesn’t check if user has permission to give roles
+
+if current_user.is_admin  # (нет)
+
 Sink: save changes in database
+
+db.add(user_role)
+db.commit()
+
 Threats: /free admin
 CWE issues:
 CWE-269(improper privilege management)
@@ -65,19 +118,56 @@ CWE-862(Missing authorization)
 
 Scenario 4. User creation
 Source: Http post /create_user/ with JSON body
-Propagation: users.py->user_service.py->crud/user.py
+
+app/api/v1/endpoints/user_management/users.py
+
+@router.post("/create_user/")
+def create_user(user: UserCreate):
+
+Propagation: users.py->user_service.py
+
+create_user(db, user)
+
+->crud/user.py
+
+crud/user.py
+
 Sanitization: Частичная (scheme validation through pydantic, not business logic)
+
+schemas/user.py
+
+class UserCreate(BaseModel):
+
 Sink: changelog in database
+
+db.add(new_user)
+db.commit()
+
 Threats: bots or input incorrect data
 CWE issues:
 CWE-20 (Improper Input Validation)
 CWE-400 (Uncontrolled Resource Consumption)
 
 Scenario 5. JWT в Authorization Header
-Source: http header authorization: bearer <token>
+Source: http header 
+authorization: bearer <token> 
+
 Propagation: dependencies.py->security.py->jwt decoding
+
+utils/dependencies.py
+
+def get_current_user(token: str = Depends(oauth2_scheme)):
+
+utils/security.py
+
+payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+
 Sanitization: check token’s sign (if done correctly)
+
 Sink: access to secured endpoints
+
+return user
+
 Threats: usage of stolen or fake token
 CWE issues:
 CWE-522 (Insufficiently Protected Credentials)
