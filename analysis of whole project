@@ -1,0 +1,84 @@
+date(actual one):11/03/26 - 18/03/26
+
+Analysis's domain: A backend API service with routes for managing users, roles, access rights, and administrative functions. 
+It examines the system components: the API layer, service layer, data access layer, database, and JWT. 
+The processes covered include user authentication, role management, user data processing, and client-API interaction.
+
+Critical Points: Personal user data, JWT tokens, user databases, role and access rights systems, application business logic, configuration data (secret keys)
+Intruders: unauthorized user, authorized user, outside software users, insiders(e.g. admin, moderators etc)
+Trust borders:
+Client -> API, source - user, destination - FastAPI backend;
+Threat: Input data (json,url,header) untrustworthy, might have trojan
+API -> Service layer, API sends data into business-logic
+Threat: without double-checking the data -> broken application logic
+Service layer -> database, running crud operations
+Threat: incorrect data processing -> leakage or data change
+JWT token -> secured endpoints, token check when has access to API
+Threat: Fake or stolen token -> access to system
+User -> Administrator, roles and permissions separation
+Threat: Privilege Escalation might happen if borders were crossed
+
+For Stride model:
+Auth>>spoofing>>external user>>unautenticated access>>high
+API(user.py)>>tempering>>user>>data corrupt>>mid
+API(auth.py)>>repudiation>>any>>can't do audit>>mid
+API(roles.py)>>elevation of privileges>>user>>get admin>>critical
+API(auth.py)>>denial of service>>external attack>>backend overheat>>mid
+utils(security.py)>>spoofing>>external attack>>gain access to system>>high
+
+for Surface attack map
+sys elem 1: API(auth) /token
+sys elem 2: API(users) /create_user/
+sys elem 3: API(users) /users
+sys elem 4: API(users} /users[id]
+sys elem 5: backend(endpoints) request body
+
+Scenario 1. Authentication and jwt generating; 
+source: input username & password through /token
+propagation: auth.py to auth_service.py -> check password -> jwt gen
+sanitization: check pass by hashing if everything was done carefully
+Sink: JWT-token generation(security.py)
+Threats: weak or hardcoded pass = fake token
+CWE issues:
+CWE-287(Improper Authentication)
+CWE-259(Hardcoded Credentials)
+
+Scenario 2. Access to user data, IDOR
+Source: Http request /users/{id} с with id params
+Propagation: users.py->user_service.py->crud/users.py->request in database
+Sanitization: no user_id checking
+Sink: SQL-query to database
+Threats: first user can get second user’s data 
+CWE issues:
+CWE-639(Authorization bypass through user controlled key)
+CWE-862(Missing Authorization)
+
+Scenario 3. Privilege Escalation
+Source: http post /users/{id}/roles/{roles_id}
+Propagation: roles.py->user_services.py->crud/role.py
+Sanitization: doesn’t check if user has permission to give roles
+Sink: save changes in database
+Threats: /free admin
+CWE issues:
+CWE-269(improper privilege management)
+CWE-862(Missing authorization)
+
+Scenario 4. User creation
+Source: Http post /create_user/ with JSON body
+Propagation: users.py->user_service.py->crud/user.py
+Sanitization: Частичная (scheme validation through pydantic, not business logic)
+Sink: changelog in database
+Threats: bots or input incorrect data
+CWE issues:
+CWE-20 (Improper Input Validation)
+CWE-400 (Uncontrolled Resource Consumption)
+
+Scenario 5. JWT в Authorization Header
+Source: http header authorization: bearer <token>
+Propagation: dependencies.py->security.py->jwt decoding
+Sanitization: check token’s sign (if done correctly)
+Sink: access to secured endpoints
+Threats: usage of stolen or fake token
+CWE issues:
+CWE-522 (Insufficiently Protected Credentials)
+CWE-287 (Improper Authentication)
