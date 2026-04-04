@@ -59,8 +59,48 @@ jwt.encode(data, SECRET_KEY, algorithm=ALGORITHM)
 
 Threats: weak or hardcoded pass = fake token
 CWE issues:
+
 CWE-287(Improper Authentication)
+
+auth.py
+# VULNERABLE — logs sensitive data
+logger.debug(f"User from DB: {user}")        # exposes full user object
+logger.debug(f"Form data: {form_data.username}")  # logs usernames
+
 CWE-259(Hardcoded Credentials)
+
+security.py
+# VULNERABLE — hardcoded credential in production code
+def test_password_hashing():
+    plain_password = "superduper"  # CWE-259
+
+
+fixed one removed sensitive debug logging
+
+
+@router.post("/token", response_model=Token)
+def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    logger.info(f"Login attempt received")  # no username in logs
+    user = get_user_by_username(db, form_data.username)
+    
+    # REMOVED these vulnerable lines:
+    # logger.debug(f"User from DB: {user}")      <- exposes user object
+    # logger.debug(f"Form data: {form_data.username}")  <- exposes username
+
+    if not user or not verify_password(form_data.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    access_token_expires = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user.username}, expires_delta=access_token_expires
+    )
+    logger.info("Token created successfully")
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
 
 Scenario 2. Access to user data, IDOR
 Source: Http request /users/{id} с with id params
@@ -85,8 +125,45 @@ db.query(User).filter(User.id == user_id).first()
 
 Threats: first user can get second user’s data 
 CWE issues:
+
 CWE-639(Authorization bypass through user controlled key)
 CWE-862(Missing Authorization)
+
+users.py
+The code uses permission_required() but never checks if the requester owns the resource:
+
+
+# VULNERABLE — any user with "read_user" permission can read ANY user's data
+@router.get("/{user_id}", dependencies=[Depends(permission_required("read_user"))])
+def get_single_user(user_id: int, db: Session = Depends(get_db)):
+    db_user = user_crud.get_user(db, user_id)  # no ownership check — IDOR
+
+//
+
+fix - added ownership check to prevent IDOR
+@router.get("/{user_id}", response_model=UserResponse, dependencies=[Depends(permission_required("read_user"))])
+def get_single_user(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)  # added
+) -> UserResponse:
+    # added ownership check — user can only read their own data
+    # unless they have admin role
+    is_admin = any(role.name == "admin" for role in current_user.roles)
+    if current_user.id != user_id and not is_admin:
+        raise HTTPException(status_code=403, detail="Access forbidden")
+    
+    db_user = user_crud.get_user(db, user_id)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return UserResponse.from_orm(db_user)
+
+//
+
+
+
+
+
 
 Scenario 3. Privilege Escalation
 Source: http post /users/{id}/roles/{roles_id}
@@ -112,9 +189,44 @@ db.add(user_role)
 db.commit()
 
 Threats: /free admin
+
+
+
+
+
 CWE issues:
+
 CWE-269(improper privilege management)
 CWE-862(Missing authorization)
+
+
+roles.py or crud/role.py
+
+remove_permission_from_role  in crud/role.py has no safety check
+
+
+# VULNERABLE — crashes if permission not in role, no validation
+def remove_permission_from_role(db: Session, role: Role, permission: Permission):
+    role.permissions.remove(permission)  # raises ValueError if not present
+
+
+in roles.py, permission_required() only checks 
+if you have a permission, not which roles you can manage
+- so a moderator could potentially manage admin roles.
+
+//
+
+crud/role.py
+fix - added existence check before removing permission
+def remove_permission_from_role(db: Session, role: Role, permission: Permission) -> Role:
+    if permission not in role.permissions:  # added safety check
+        raise HTTPException(status_code=404, detail="Permission not assigned to this role")
+    role.permissions.remove(permission)
+    db.commit()
+    db.refresh(role)
+    return role
+
+//
 
 Scenario 4. User creation
 Source: Http post /create_user/ with JSON body
@@ -144,9 +256,55 @@ db.add(new_user)
 db.commit()
 
 Threats: bots or input incorrect data
+
+
+
+
+
 CWE issues:
+
 CWE-20 (Improper Input Validation)
 CWE-400 (Uncontrolled Resource Consumption)
+
+users.py or crud/user.py
+
+In crud/user.py, the get_all_users has no upper bound protection:
+
+# VULNERABLE — limit is accepted from user but not capped
+def get_all_users(db: Session, skip: int = 0, limit: int = 10):
+    users = db.query(User).offset(skip).limit(limit).all()
+
+
+A user could send limit=1000000 and overload the DB. 
+Also no input sanitization on username or email beyond Pydantic's basic type checks
+
+//
+users.py
+
+fix - capped limit in endpoint to prevent resource abuse
+
+@router.get("/", response_model=list[UserResponse], dependencies=[Depends(permission_required("read_all_users"))])
+def get_all_users_list(
+    skip: int = 0,
+    limit: int = Query(default=10, le=100),  # added le=100 hard cap
+    db: Session = Depends(get_db)
+) -> list[UserResponse]:
+    db_users = user_crud.get_all_users(db, skip, limit)
+    return [UserResponse.from_orm(db_user) for db_user in db_users]
+
+crud/users.py
+
+fix - same cap enforced at crud level too
+def get_all_users(db: Session, skip: int = 0, limit: int = 10):
+    limit = min(limit, 100)  # hard cap regardless of what's passed in
+    users = db.query(User).offset(skip).limit(limit).all()
+    for user in users:
+        user.roles = [role.name for role in user.roles]
+    return users
+
+
+//
+
 
 Scenario 5. JWT в Authorization Header
 Source: http header 
@@ -169,6 +327,103 @@ Sink: access to secured endpoints
 return user
 
 Threats: usage of stolen or fake token
+
+
+
+
+
 CWE issues:
+
 CWE-522 (Insufficiently Protected Credentials)
 CWE-287 (Improper Authentication)
+
+dependencies.py or security.py
+
+In dependencies.py, JWT errors are all caught as one generic exception:
+
+# VULNERABLE — swallows all JWT errors the same way, no token expiry distinction
+except jwt.PyJWTError:
+    raise credentials_exception
+
+expired token and a forged token get the same response — you lose audit trail detail. 
+security.py has no token revocation mechanism (stolen tokens stay valid until expiry)
+
+
+//
+
+security.py
+
+a little fix: removed hardcoded credentials from production code
+# test_password_hashing() moved to tests/test_security.py
+
+from datetime import datetime, timedelta
+from typing import Optional
+import jwt
+from app.utils.config import settings
+from passlib.context import CryptContext
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+def verify_password(plain_password, hashed_password):
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password):
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.utcnow() + expires_delta
+    else:
+        expire = datetime.utcnow() + timedelta(minutes=15)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    return encoded_jwt
+
+# tests/test_security.py  <-- put it here instead
+# def test_password_hashing():
+
+
+#     plain_password = os.getenv("TEST_PASSWORD")
+#     hashed = get_password_hash(plain_password)
+#     assert verify_password(plain_password, hashed)
+
+
+
+dependencies.py
+
+fix - distinguish between expired and invalid tokens
+def get_current_user(db: Session = Depends(get_db), token: str = Depends(oauth2_scheme)):
+    from app.crud.user import get_user_by_username
+
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise credentials_exception
+        token_data = TokenData(username=username)
+
+    except jwt.ExpiredSignatureError:  # added — separate expired token handling
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has expired",  # distinct message for audit clarity
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    except jwt.PyJWTError:  # remaining cases = truly invalid/forged token
+        raise credentials_exception
+
+    user = get_user_by_username(db, username=token_data.username)
+    if user is None:
+        raise credentials_exception
+    return user
+
+
+
+
+//
